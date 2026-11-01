@@ -1,8 +1,14 @@
+import time
+import traceback
+
 import click
-import requests
 from flask import current_app
 
 from app import redis_cache
+from app.api.v1.formats_namespace import cached_format_helper, cached_top_pokemon_helper
+from app.api.v1.utils import get_lookback_timestamp_from_key
+from app.api.v1.matches_namespace import cached_best_matches_helper
+from app.api.v1.pokemon_namespace import cached_pokemon_usage_helper, cached_pokemon_detail_helper
 from app.tasks import bp
 
 
@@ -58,11 +64,30 @@ def echo_keys():
         if cursor == 0:
             return
 
+def execute_and_time(cache_name, method, *args, **kwargs):
+    click.echo(f"-----------------------------------------------\nPopulating {cache_name} cache...")
+    start_time = time.perf_counter()
+    try:
+        with current_app.test_request_context(base_url=current_app.config["BASE_URL"]):
+            result = method(*args, **kwargs)
+        elapsed = time.perf_counter() - start_time
+        click.echo(f"Finished populating {cache_name} cache (took {elapsed:.2f} seconds)")
+        return result
+    except Exception as e:
+        elapsed = time.perf_counter() - start_time
+        click.echo(
+            f"Error populating {cache_name} cache after {elapsed:.2f} seconds: "
+            f"{type(e).__module__}.{type(e).__name__}: {e!r}\n{traceback.format_exc()}",
+            err=True,
+        )
+        return None
+
 @cacheops.command('warm')
 @click.pass_context
 @click.option('--format_id', '-f', type=int)
 @click.option('--api_version', '-v', type=int, default=1, help="Version of the API to warm the cache for.")
 def warm(ctx, format_id, api_version):
+    click.echo(f"Warming cache for format_id={format_id} and api_version={api_version}")
     if api_version == 0:
         click.echo("WARNING: api v0 is deprecated. No cache is maintained for these endpoints any longer.")
         delete_keys("*:v0:*")
@@ -72,69 +97,57 @@ def warm(ctx, format_id, api_version):
         format_id = current_app.config.get('CURRENT_FORMAT_ID')
     
     #delete old format keys
+    click.echo("Deleting all format-related cache keys")
     ctx.invoke(clear_format, format_id=format_id)
 
-    # recreate cache for format endpoint. If this format is the current one, cache 50 pokemon. Will only cache 10
-    # for non-current pokemon as less people will be looking for that data.
-    top_pokemon_count = 50 if format_id == current_app.config.get('CURRENT_FORMAT_ID') else 10
-    format_url = f"{current_app.config['BASE_URL']}/api/v{api_version}/formats/{format_id}?top_pokemon_count={top_pokemon_count}"
-    click.echo(f"Calling {format_url} to warm format cache")
-    try:
-        format_detail = requests.get(format_url)
-        if format_detail.status_code == 200:
-            # calculate pokemon usage change for the default lookback period (will do other lookback periods at a later
-            # time, but this one is used on the website's home page
-            usage_url = f"{current_app.config['BASE_URL']}/api/v{api_version}/pokemon/usage?format_id={format_id}"
-            click.echo(f"Calling {usage_url} to warm pokemon usage cache")
-            usage_details = requests.get(usage_url)
-            if not usage_details.ok:
-                click.echo(f"Failed to populate pokemon usage cache: {usage_details.status_code}: {usage_details.text}")
+    # warm cache for endpoint 'best_previous_day'
+    execute_and_time("best matches", cached_best_matches_helper, format_id)
 
-            pokemon_cache_keys = get_matching_keys(f"pokemon_stats:v{api_version}:{format_id}:*")
-            pokemon_ids = [int(x.split(':')[-2]) for x in pokemon_cache_keys]
+    for lookback_cache_key in ('all', '30days', 'week', 'day'):
+        click.echo(f"-----------------------------------------------\n"
+                   f"Processing lookback cache key '{lookback_cache_key}'")
+        lookback_timestamp = get_lookback_timestamp_from_key(lookback_cache_key)
+        execute_and_time(f"format (lookback={lookback_cache_key})",
+                         cached_format_helper,
+                         format_id, lookback_cache_key, lookback_timestamp)
+        if lookback_cache_key != 'all':
+            # this calculates the change in pokemon usage over a given time period, so 'all' is not applicable here
+            execute_and_time(f"pokemon usage (lookback={lookback_cache_key})",
+                             cached_pokemon_usage_helper,
+                             format_id, lookback_cache_key)
 
-            format_detail = format_detail.json()
-            for pokemon in format_detail['data']['top_pokemon']:
-                # delete old key
-                if pokemon['id'] in pokemon_ids:
-                    delete_keys(f"pokemon_stats:v{api_version}:{format_id}:{pokemon['id']}:*")
-                    pokemon_ids.remove(pokemon['id'])
+        # if either this is the default format, or the default lookback period ('all'), then cache responses for the top
+        # N pokemon's details as well.
+        if format_id == current_app.config.get('CURRENT_FORMAT_ID') or lookback_cache_key == 'all':
+            top_pokemon_list = execute_and_time(f"format top pokemon (lookback={lookback_cache_key})",
+                                                cached_top_pokemon_helper,
+                                                format_id, lookback_cache_key, lookback_timestamp)
+            top_pokemon_count = 50 \
+                if format_id == current_app.config.get('CURRENT_FORMAT_ID') and lookback_cache_key == 'all' \
+                else 10
+            top_pokemon_ids = [x[0] for x in top_pokemon_list[:top_pokemon_count]]
 
-                # call endpoint to repopulate cache
-                pokemon_url = f"{current_app.config['BASE_URL']}/api/v{api_version}/pokemon/{pokemon['id']}?format_id={format_id}"
-                click.echo(f"Calling {pokemon_url} to warm cache for pokemon {pokemon['name']}")
-                pokemon_detail = requests.get(pokemon_url)
-                if pokemon_detail.status_code != 200:
-                    click.echo(f"ERROR: web request to warm cache for pokemon {pokemon['name']} failed. "
-                               f"{pokemon_detail.status_code}: {pokemon_detail.text}")
+            # cache_key = f"pokemon_stats:v1:{format_id}:{pokemon_id}:{lookback_cache_key}"
+            pokemon_cache_keys = get_matching_keys(f"pokemon_stats:v{api_version}:{format_id}:*:{lookback_cache_key}")
+            cached_pokemon_ids = [int(x.split(':')[-2]) for x in pokemon_cache_keys]
+
+            # loop through new top pokemon, delete existing cache entries if present, then update cache with new data
+            for pokemon_id in top_pokemon_ids:
+                if pokemon_id in cached_pokemon_ids:
+                    delete_keys(f"pokemon_stats:v{api_version}:{format_id}:{pokemon_id}:{lookback_cache_key}")
+                    cached_pokemon_ids.remove(pokemon_id)
+                execute_and_time(f"pokemon detail (id={pokemon_id}, lookback={lookback_cache_key})",
+                                 cached_pokemon_detail_helper,
+                                 format_id, pokemon_id, lookback_cache_key)
 
             # delete any old pokemon cache keys that weren't removed as part of the above
-            if len(pokemon_ids) > 0:
-                click.echo(f"Will remove outdated cache keys for pokemon with ids {pokemon_ids}")
-                for pokemon_id in pokemon_ids:
-                    delete_keys(f"pokemon_stats:v{api_version}:{format_id}:{pokemon_id}:*")
+            if len(cached_pokemon_ids) > 0:
+                click.echo(f"Will remove outdated cache keys for pokemon with ids {cached_pokemon_ids}")
+                for pokemon_id in cached_pokemon_ids:
+                    delete_keys(f"pokemon_stats:v{api_version}:{format_id}:{pokemon_id}:{lookback_cache_key}")
+
+        # otherwise just delete any pokemon detail cache entries that were created through user requests
         else:
-            click.echo(f"ERROR: web request to warm cache for format {format_id} failed. "
-                       f"{format_detail.status_code}: {format_detail.text}")
-
-        if api_version == 1:
-            # warm cache for new endpoint 'best_previous_day' that only exists in v1
-            best_prev_day_url = f"{current_app.config['BASE_URL']}/api/v{api_version}/matches/best_previous_day?format_id={format_id}"
-            click.echo(f"Calling {best_prev_day_url} to warm cache for home page top 50 matches in last 24 hours")
-            best_prev_response = requests.get(best_prev_day_url)
-            if best_prev_response.status_code != 200:
-                click.echo(f"ERROR: web request to warm cache for home page failed. "
-                           f"{best_prev_response.status_code}: {best_prev_response.text} ")
-
-
-        # populate usage stats for non default lookback periods
-        for lookback in ['30days', 'day']:
-            usage_url = f"{current_app.config['BASE_URL']}/api/v{api_version}/pokemon/usage?format_id={format_id}&lookback={lookback}"
-            click.echo(f"Calling {usage_url} to warm pokemon usage cache for lookback {lookback}")
-            usage_details = requests.get(usage_url)
-            if not usage_details.ok:
-                click.echo(
-                    f"Failed to populate pokemon usage cache: {usage_details.status_code}: {usage_details.text}")
-
-    except Exception as e:
-        click.echo(f"ERROR: exception thrown while warming cache: {e}")
+            click.echo(f"-----------------------------------------------\nDeleting pokemon stat cache entries for "
+                       f"format_id={format_id} and lookback={lookback_cache_key}")
+            delete_keys(f"pokemon_stats:v{api_version}:{format_id}:*:{lookback_cache_key}")

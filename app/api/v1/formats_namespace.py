@@ -12,6 +12,7 @@ from app.api.v1 import api_v1
 from app.api.v1.errors import APIError, error_response, NotFoundError
 from app.api.v1.pagination import pagination_model, paginate_query
 from app.api.v1.pokemon_namespace import teammate_frequency_model
+from app.api.v1.utils import get_lookback_timestamp_from_key
 from app.models import Format, Match, PlayerMatchPokemon, PlayerMatch, Pokemon
 
 format_ns = Namespace('Formats', description='Endpoints related to game format, as specified by showdown API.')
@@ -60,6 +61,83 @@ format_detail_response = api_v1.model('FormatDetailResponse', {
     'success': fields.Boolean(example=True),
     'data': fields.List(fields.Nested(format_model))
 })
+
+# returns a base response object with the number of matches and teams present for a given format and lookback time window.
+# this base response is cached to prevent having to query the number of matches every time this endpoint is called -
+# this count will only change at match ingestion time. A helper function is used so that ingestion process can populate
+# the cache without having to worry about the endpoint timing out.
+def cached_format_helper(format_id, lookback_cache_key, lookback_timestamp):
+    format_cache_key = f"format_stats:v1:{format_id}:{lookback_cache_key}"
+    response = redis_cache.get(format_cache_key)
+    if response is None:
+        format = Format.query.get(format_id)
+        if format is None:
+            raise NotFoundError(f'Format with id {format_id} not found.')
+        response = {
+            'success': True,
+            'data': format.to_dict()
+        }
+        # get total count of matches in this format
+        match_count_query = Match.query.filter_by(format_id=format_id)
+        if lookback_timestamp is not None:
+            match_count_query = match_count_query.filter(Match.upload_time >= int(lookback_timestamp.timestamp()))
+        match_count = match_count_query.count()
+        response['data']['match_count'] = match_count
+        response['data']['team_count'] = match_count * 2
+        redis_cache.setex(format_cache_key, 2100, json.dumps(response))
+        logging.info(f"calculated response base object from query and stored to cache.")
+    else:
+        response = json.loads(response)
+        logging.info(f"retrieved response base object from cache.")
+
+    return response
+
+# checks if the top pokemon for a format and lookback period are already cached. If true, returns the cached data, and
+# if false, calculates the top pokemon and caches that result. This method in particular can take a long time if there
+# are a lot of matches, so it is pulled into a helper function so the ingestion process can populate the cache without
+# using a request that can potentially time out.
+def cached_top_pokemon_helper(format_id, lookback_cache_key, lookback_timestamp):
+    top_pokemon_cache_key = f"format_pokemon_stats:v1:{format_id}:{lookback_cache_key}"
+    top_pokemon_list = redis_cache.get(top_pokemon_cache_key)
+    if top_pokemon_list is None:
+        # no cached top mons, must do search again
+        top_pokemon_query = db.session.query(
+            case(
+                (Pokemon.is_cosmetic_only == True, Pokemon.base_species_id),
+                else_=Pokemon.id
+            ).label("pokemon_id"),
+            func.count('*').label('pokemon_count')
+        ).select_from(
+            PlayerMatchPokemon
+        ).join(
+            PlayerMatch, PlayerMatchPokemon.player_match_id == PlayerMatch.id
+        ).join(
+            Match, PlayerMatch.match_id == Match.id
+        ).join(
+            Pokemon, PlayerMatchPokemon.pokemon_id == Pokemon.id
+        ).filter(
+            Match.format_id == format_id,
+        ).group_by(
+            case(
+                (Pokemon.is_cosmetic_only == True, Pokemon.base_species_id),
+                else_=Pokemon.id
+            ),
+        ).order_by(
+            func.count('*').desc()
+        )
+        if lookback_timestamp is not None:
+            top_pokemon_query = top_pokemon_query.filter(Match.upload_time >= int(lookback_timestamp.timestamp()))
+
+        top_pokemon_list = [(x[0], x[1]) for x in top_pokemon_query.all()]
+        redis_cache.setex(top_pokemon_cache_key, 2100, json.dumps(top_pokemon_list))
+        logging.info(f"Stored top pokemon list in cache with key {top_pokemon_cache_key}")
+    else:
+        top_pokemon_list = json.loads(top_pokemon_list)
+        logging.info(f"pulled top pokemon list from cache.")
+
+    return top_pokemon_list
+
+
 """Fetches details about a specific format, including total number of matches in the format and the top n most used 
 pokemon in games of this format."""
 @format_ns.route('/<int:format_id>')
@@ -71,75 +149,17 @@ class FormatDetail(Resource):
     @format_ns.response(404, 'Format not found', error_response)
     @format_ns.response(500, 'Internal server error', error_response)
     def get(self, format_id):
-        # calculate the period of time to look for matches in this format
-        lookback = request.args.get('lookback', 'all', type=str)
-        lookback_time = None
-        if lookback == 'day':
-            lookback_time = datetime.datetime.now() - datetime.timedelta(days=1)
-        elif lookback == 'week':
-            lookback_time = datetime.datetime.now() - datetime.timedelta(days=7)
-        elif lookback == '30days':
-            lookback_time = datetime.datetime.now() - datetime.timedelta(days=30)
+        lookback_cache_key = request.args.get('lookback', 'all', type=str)
+        lookback_timestamp = get_lookback_timestamp_from_key(lookback_cache_key)
 
-        # cache is split between format data itself and pokemon data. First, check if format data is present and if not,
-        # calculate it
-        format_cache_key = f"format_stats:v1:{format_id}:{lookback}"
-        response = redis_cache.get(format_cache_key)
-        if response is None:
-            format = Format.query.get(format_id)
-            if format is None:
-                raise NotFoundError(f'Format with id {format_id} not found.')
-            response = {
-                'success': True,
-                'data': format.to_dict()
-            }
-            # get total count of matches in this format
-            match_count_query = Match.query.filter_by(format_id=format_id)
-            if lookback_time is not None:
-                match_count_query = match_count_query.filter(Match.upload_time >= int(lookback_time.timestamp()))
-            match_count = match_count_query.count()
-            response['data']['match_count'] = match_count
-            response['data']['team_count'] = match_count * 2
+        # get the base response object from the cache, or calculate it if no cached version exists
+        response = cached_format_helper(format_id, lookback_cache_key, lookback_timestamp)
 
-        # now check if pokemon usage data is stored in the cache. If not, do a query to get counts of all pokemon used
-        top_pokemon_cache_key = f"format_pokemon_stats:v1:{format_id}:{lookback}"
-        top_pokemon_list = redis_cache.get(top_pokemon_cache_key)
-        if top_pokemon_list is None:
-            # no cached top mons, must do search again
-            top_pokemon_query = db.session.query(
-                case(
-                    (Pokemon.is_cosmetic_only == True, Pokemon.base_species_id),
-                    else_=Pokemon.id
-                ).label("pokemon_id"),
-                func.count('*').label('pokemon_count')
-            ).select_from(
-                PlayerMatchPokemon
-            ).join(
-                PlayerMatch, PlayerMatchPokemon.player_match_id == PlayerMatch.id
-            ).join(
-                Match, PlayerMatch.match_id == Match.id
-            ).join(
-                Pokemon, PlayerMatchPokemon.pokemon_id == Pokemon.id
-            ).filter(
-                Match.format_id == format_id,
-            ).group_by(
-                case(
-                    (Pokemon.is_cosmetic_only == True, Pokemon.base_species_id),
-                    else_=Pokemon.id
-                ),
-            ).order_by(
-                func.count('*').desc()
-            )
-            if lookback_time is not None:
-                top_pokemon_query = top_pokemon_query.filter(Match.upload_time >= int(lookback_time.timestamp()))
+        # get the top pokemon (and their counts) for this format/lookback period. As above, the cached version will be
+        # used if it exists, and if not it will be calculated and the cache will be populated.
+        top_pokemon_list = cached_top_pokemon_helper(format_id, lookback_cache_key, lookback_timestamp)
 
-            top_pokemon_list = [(x[0], x[1]) for x in top_pokemon_query.all()]
-            redis_cache.setex(top_pokemon_cache_key, 2100, json.dumps(top_pokemon_list))
-            logging.info(f"Stored top pokemon list in cache with key {top_pokemon_cache_key}")
-        else:
-            top_pokemon_list = json.loads(top_pokemon_list)
-            logging.info(f"pulled top pokemon list from cache.")
-
+        # combine these two into a complete response, including however many pokemon the requestor has specified
         top_pokemon_count = request.args.get('top_pokemon_count', 6, type=int)
         response['data']['top_pokemon'] = []
         for pokemon in top_pokemon_list[:top_pokemon_count]:

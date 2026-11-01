@@ -366,186 +366,214 @@ def generate_pokemon_clauses(query_dict, pokemon_filter_list, pmp_table_alias):
 
     return query_dict
 
+# search logic itself has been separated into a helper function so it can be used both in the search endpoint and the
+# logic to fetch the top 50 ranked matches of the day, which is implemented as a search.
+def perform_search(search_data):
+    query_dict = {
+        "select": [],
+        "from": [],
+        "join": [],
+        "where": [],
+        "group_by": [],
+        "having": [],
+        "order_by": [],
+    }
+    query_dict['select'].append("DISTINCT m.id")
+    query_dict['from'].append("matches as m")
 
-"""Endpoint to search matches on various critera as outlined by the search_request_model."""
+    # filters on the matches table
+    if 'format_id' in search_data and search_data['format_id'] != "":
+        query_dict['where'].append(f"m.format_id={search_data['format_id']}")
+
+    if 'time_range' in search_data:
+        if 'start' in search_data['time_range']:
+            query_dict['where'].append(f"m.upload_time >= {search_data['time_range']['start']}")
+        if 'end' in search_data['time_range']:
+            query_dict['where'].append(f"m.upload_time <= {search_data['time_range']['end']}")
+
+    if 'rating' in search_data:
+        if 'unrated_only' in search_data['rating'] and search_data['rating']['unrated_only'] is True:
+            if 'min' in search_data['rating'] or 'max' in search_data['rating']:
+                raise ValidationError("'rating' parameters are invalid - cannot provide rating range while "
+                                      "'unrated_only' parameter is set to 'true'.")
+
+            query_dict['where'].append(f"m.rating is null")
+
+        if 'min' in search_data['rating'] and search_data.get('rating', 'min') != None:
+            query_dict['where'].append(f"m.rating >= {search_data['rating']['min']}")
+
+        if 'max' in search_data['rating'] and search_data.get('rating', 'max') != None:
+            query_dict['where'].append(f"m.rating <= {search_data['rating']['max']}")
+
+    if 'set_id' in search_data:
+        query_dict['where'].append(f"m.set_id={search_data['set_id']}")
+
+    # team filters (mutually exclusive with player_id, player_name, and pokemon filters below)
+    if 'team1' in search_data or 'team2' in search_data:
+        if 'pokemon' in search_data and len(search_data['pokemon']) > 0:
+            raise ValidationError("Invalid search parameters. Either provide pokemon in 'team1'/'team2' params or in"
+                              "'pokemon' param, but not both.")
+        elif 'player_id' in search_data or 'player_name' in search_data:
+            raise ValidationError("Invalid search paramters. If using team specification, must tie player_id to one of "
+                              "'team1' or 'team2'")
+
+        # join player_matches table for both teams regardless of whether team 2 is specified, otherwise searches
+        # for teams of 2+ pokemon don't work
+        query_dict['join'].append(f"player_matches as pm1 on m.id=pm1.match_id")
+        query_dict['join'].append(f"player_matches as pm2 on m.id=pm2.match_id")
+        query_dict['where'].append(f"pm1.player_id<pm2.player_id")
+
+        if 'team1' in search_data:
+            if 'player_id' in search_data['team1']:
+                query_dict['where'].append(f"pm1.player_id={search_data['team1']['player_id']}")
+            if 'is_winner' in search_data['team1']:
+                if search_data['team1']['is_winner'] is True:
+                    query_dict['where'].append(f"pm1.won_match=1")
+                else:
+                    query_dict['where'].append(f"pm1.won_match=0")
+            if 'pokemon' in search_data['team1'] and len(search_data['team1']['pokemon']) > 0:
+                query_dict['join'].append(f"pm_pokemon as pmp1 on pm1.id=pmp1.player_match_id")
+                query_dict = generate_pokemon_clauses(query_dict, search_data['team1']['pokemon'], 'pmp1')
+
+        if 'team2' in search_data:
+            if 'player_id' in search_data['team2']:
+                query_dict['where'].append(f"pm2.player_id={search_data['team2']['player_id']}")
+            if 'is_winner' in search_data['team2']:
+                if search_data['team2']['is_winner'] is True:
+                    query_dict['where'].append(f"pm2.won_match=1")
+                else:
+                    query_dict['where'].append(f"pm2.won_match=0")
+            if 'pokemon' in search_data['team2'] and len(search_data['team2']['pokemon']) > 0:
+                query_dict['join'].append(f"pm_pokemon as pmp2 on pm2.id=pmp2.player_match_id")
+                query_dict = generate_pokemon_clauses(query_dict, search_data['team2']['pokemon'], 'pmp2')
+
+    # join to player_match to filter on player data
+    if 'player_id' in search_data:
+        query_dict['join'].append(f"player_matches as pm on m.id=pm.match_id")
+        query_dict['where'].append(f"pm.player_id={search_data['player_id']}")
+
+    elif 'player_name' in search_data:
+        query_dict['join'].append(f"player_matches as pm on m.id=pm.match_id")
+        query_dict['join'].append(f"players as p on pm.player_id=p.id")
+        query_dict['where'].append(f"p.name=\"{search_data['player_name']}\"")
+
+    # join to pm_pokemon to filter on pokemon data
+    if 'pokemon' in search_data and len(search_data['pokemon']) > 0:
+        # if the join clauses aren't empty, the join to player_matches must already exist. If not, add it
+        if len(query_dict['join']) == 0:
+            query_dict['join'].append(f"player_matches as pm on m.id=pm.match_id")
+        query_dict['join'].append(f"pm_pokemon as pmp on pm.id=pmp.player_match_id")
+        query_dict = generate_pokemon_clauses(query_dict, search_data['pokemon'], 'pmp')
+
+    # set up the query to get match objects at the end; done at this point to preserve ordering
+    match_obj_query = Match.query
+    if 'order_by' in search_data and search_data['order_by'] == 'rating':
+        match_obj_query = match_obj_query.order_by(Match.rating.desc(), Match.id.desc())
+        query_dict['select'].append("m.rating")
+        query_dict['order_by'].append("m.rating desc")
+        query_dict['order_by'].append("m.id desc")
+        if len(query_dict['group_by']) > 0:
+            query_dict['group_by'].append("m.rating")
+
+    else:
+        match_obj_query = match_obj_query.order_by(Match.upload_time.desc(), Match.id.desc())
+        query_dict['select'].append("m.upload_time")
+        query_dict['order_by'].append("m.upload_time desc")
+        query_dict['order_by'].append('m.id desc')
+        if len(query_dict['group_by']) > 0:
+            query_dict['group_by'].append("m.upload_time")
+
+    query_string = f"SELECT {','.join(query_dict['select'])} FROM {','.join(query_dict['from'])}"
+    if len(query_dict['join']) > 0:
+        query_string += f" JOIN {' JOIN '.join(query_dict['join'])}"
+    if len(query_dict['where']) > 0:
+        query_string += f" WHERE {' AND '.join(query_dict['where'])}"
+    if len(query_dict['group_by']) > 0:
+        query_string += f" GROUP BY {', '.join(query_dict['group_by'])}"
+    if len(query_dict['having']) > 0:
+        query_string += f" HAVING {' AND '.join(query_dict['having'])}"
+    if len(query_dict['order_by']) > 0:
+        query_string += f" ORDER BY {', '.join(query_dict['order_by'])}"
+
+    page = search_data['page'] if 'page' in search_data else 1
+    limit = search_data['limit'] if 'limit' in search_data else default_match_limit
+    offset = (page - 1) * limit
+    query_string += f" LIMIT {limit+1} OFFSET {offset}"
+
+    #print(f"Constructed query:\n{query_string}\n-------")
+    match_search_results = db.session.execute(text(query_string)).all()
+    match_ids = [x[0] for x in match_search_results]
+
+    response_json = {
+        'success': True,
+        'data': [],
+        'pagination': {
+            'page': page,
+            'items_per_page': limit,
+            'has_next': False
+        }
+    }
+    if len(match_ids) != 0 and len(match_ids) > limit:
+        response_json['pagination']['has_next'] = True
+        match_ids = match_ids[:limit]
+
+    # once ids are obtained, load Match objects into memory with additional query
+    # start_time = time.perf_counter()
+    match_obj_query = match_obj_query.filter(Match.id.in_(match_ids))
+    # print(f"Generated match obj query: {match_obj_query.statement.compile(compile_kwargs={"literal_binds": True})}")
+    match_objs = match_obj_query.all()
+    # print(f"Found {len(match_objs)} matches for object query")
+
+    # temp check to ensure order is maintained
+    '''for ind, match_record in enumerate(match_objs):
+        if match_search_results[ind][0] != match_record.id:
+            print(f"OUT OF ORDER! {match_search_results[ind]} vs {match_record.to_dict}")'''
+
+    response_json['data'] = format_match_data(match_objs)
+    # end_time = time.perf_counter()
+    # print(f"Response time: {end_time - start_time}")
+    return response_json
+
+
+"""Endpoint to search matches on various criteria as outlined by the search_request_model."""
 @matches_ns.route('/search')
 class SearchMatches(Resource):
-    # actual search logic is in static helper function so it can also be used to get the top 50 ranked matches of the
-    # day in endpoint following this one.
-    @staticmethod
-    def perform_search(search_data):
-        query_dict = {
-            "select": [],
-            "from": [],
-            "join": [],
-            "where": [],
-            "group_by": [],
-            "having": [],
-            "order_by": [],
-        }
-        query_dict['select'].append("DISTINCT m.id")
-        query_dict['from'].append("matches as m")
-
-        # filters on the matches table
-        if 'format_id' in search_data and search_data['format_id'] != "":
-            query_dict['where'].append(f"m.format_id={search_data['format_id']}")
-
-        if 'time_range' in search_data:
-            if 'start' in search_data['time_range']:
-                query_dict['where'].append(f"m.upload_time >= {search_data['time_range']['start']}")
-            if 'end' in search_data['time_range']:
-                query_dict['where'].append(f"m.upload_time <= {search_data['time_range']['end']}")
-
-        if 'rating' in search_data:
-            if 'unrated_only' in search_data['rating'] and search_data['rating']['unrated_only'] is True:
-                if 'min' in search_data['rating'] or 'max' in search_data['rating']:
-                    raise ValidationError("'rating' parameters are invalid - cannot provide rating range while "
-                                          "'unrated_only' parameter is set to 'true'.")
-
-                query_dict['where'].append(f"m.rating is null")
-
-            if 'min' in search_data['rating'] and search_data.get('rating', 'min') != None:
-                query_dict['where'].append(f"m.rating >= {search_data['rating']['min']}")
-
-            if 'max' in search_data['rating'] and search_data.get('rating', 'max') != None:
-                query_dict['where'].append(f"m.rating <= {search_data['rating']['max']}")
-
-        if 'set_id' in search_data:
-            query_dict['where'].append(f"m.set_id={search_data['set_id']}")
-
-        # team filters (mutually exclusive with player_id, player_name, and pokemon filters below)
-        if 'team1' in search_data or 'team2' in search_data:
-            if 'pokemon' in search_data and len(search_data['pokemon']) > 0:
-                raise ValidationError("Invalid search parameters. Either provide pokemon in 'team1'/'team2' params or in"
-                                  "'pokemon' param, but not both.")
-            elif 'player_id' in search_data or 'player_name' in search_data:
-                raise ValidationError("Invalid search paramters. If using team specification, must tie player_id to one of "
-                                  "'team1' or 'team2'")
-
-            # join player_matches table for both teams regardless of whether team 2 is specified, otherwise searches
-            # for teams of 2+ pokemon don't work
-            query_dict['join'].append(f"player_matches as pm1 on m.id=pm1.match_id")
-            query_dict['join'].append(f"player_matches as pm2 on m.id=pm2.match_id")
-            query_dict['where'].append(f"pm1.player_id<pm2.player_id")
-
-            if 'team1' in search_data:
-                if 'player_id' in search_data['team1']:
-                    query_dict['where'].append(f"pm1.player_id={search_data['team1']['player_id']}")
-                if 'is_winner' in search_data['team1']:
-                    if search_data['team1']['is_winner'] is True:
-                        query_dict['where'].append(f"pm1.won_match=1")
-                    else:
-                        query_dict['where'].append(f"pm1.won_match=0")
-                if 'pokemon' in search_data['team1'] and len(search_data['team1']['pokemon']) > 0:
-                    query_dict['join'].append(f"pm_pokemon as pmp1 on pm1.id=pmp1.player_match_id")
-                    query_dict = generate_pokemon_clauses(query_dict, search_data['team1']['pokemon'], 'pmp1')
-
-            if 'team2' in search_data:
-                if 'player_id' in search_data['team2']:
-                    query_dict['where'].append(f"pm2.player_id={search_data['team2']['player_id']}")
-                if 'is_winner' in search_data['team2']:
-                    if search_data['team2']['is_winner'] is True:
-                        query_dict['where'].append(f"pm2.won_match=1")
-                    else:
-                        query_dict['where'].append(f"pm2.won_match=0")
-                if 'pokemon' in search_data['team2'] and len(search_data['team2']['pokemon']) > 0:
-                    query_dict['join'].append(f"pm_pokemon as pmp2 on pm2.id=pmp2.player_match_id")
-                    query_dict = generate_pokemon_clauses(query_dict, search_data['team2']['pokemon'], 'pmp2')
-
-        # join to player_match to filter on player data
-        if 'player_id' in search_data:
-            query_dict['join'].append(f"player_matches as pm on m.id=pm.match_id")
-            query_dict['where'].append(f"pm.player_id={search_data['player_id']}")
-
-        elif 'player_name' in search_data:
-            query_dict['join'].append(f"player_matches as pm on m.id=pm.match_id")
-            query_dict['join'].append(f"players as p on pm.player_id=p.id")
-            query_dict['where'].append(f"p.name=\"{search_data['player_name']}\"")
-
-        # join to pm_pokemon to filter on pokemon data
-        if 'pokemon' in search_data and len(search_data['pokemon']) > 0:
-            # if the join clauses aren't empty, the join to player_matches must already exist. If not, add it
-            if len(query_dict['join']) == 0:
-                query_dict['join'].append(f"player_matches as pm on m.id=pm.match_id")
-            query_dict['join'].append(f"pm_pokemon as pmp on pm.id=pmp.player_match_id")
-            query_dict = generate_pokemon_clauses(query_dict, search_data['pokemon'], 'pmp')
-
-        # set up the query to get match objects at the end; done at this point to preserve ordering
-        match_obj_query = Match.query
-        if 'order_by' in search_data and search_data['order_by'] == 'rating':
-            match_obj_query = match_obj_query.order_by(Match.rating.desc(), Match.id.desc())
-            query_dict['select'].append("m.rating")
-            query_dict['order_by'].append("m.rating desc")
-            query_dict['order_by'].append("m.id desc")
-            if len(query_dict['group_by']) > 0:
-                query_dict['group_by'].append("m.rating")
-
-        else:
-            match_obj_query = match_obj_query.order_by(Match.upload_time.desc(), Match.id.desc())
-            query_dict['select'].append("m.upload_time")
-            query_dict['order_by'].append("m.upload_time desc")
-            query_dict['order_by'].append('m.id desc')
-            if len(query_dict['group_by']) > 0:
-                query_dict['group_by'].append("m.upload_time")
-
-        query_string = f"SELECT {','.join(query_dict['select'])} FROM {','.join(query_dict['from'])}"
-        if len(query_dict['join']) > 0:
-            query_string += f" JOIN {' JOIN '.join(query_dict['join'])}"
-        if len(query_dict['where']) > 0:
-            query_string += f" WHERE {' AND '.join(query_dict['where'])}"
-        if len(query_dict['group_by']) > 0:
-            query_string += f" GROUP BY {', '.join(query_dict['group_by'])}"
-        if len(query_dict['having']) > 0:
-            query_string += f" HAVING {' AND '.join(query_dict['having'])}"
-        if len(query_dict['order_by']) > 0:
-            query_string += f" ORDER BY {', '.join(query_dict['order_by'])}"
-
-        page = search_data['page'] if 'page' in search_data else 1
-        limit = search_data['limit'] if 'limit' in search_data else default_match_limit
-        offset = (page - 1) * limit
-        query_string += f" LIMIT {limit+1} OFFSET {offset}"
-
-        #print(f"Constructed query:\n{query_string}\n-------")
-        match_search_results = db.session.execute(text(query_string)).all()
-        match_ids = [x[0] for x in match_search_results]
-
-        response_json = {
-            'success': True,
-            'data': [],
-            'pagination': {
-                'page': page,
-                'items_per_page': limit,
-                'has_next': False
-            }
-        }
-        if len(match_ids) != 0 and len(match_ids) > limit:
-            response_json['pagination']['has_next'] = True
-            match_ids = match_ids[:limit]
-
-        # once ids are obtained, load Match objects into memory with additional query
-        # start_time = time.perf_counter()
-        match_obj_query = match_obj_query.filter(Match.id.in_(match_ids))
-        # print(f"Generated match obj query: {match_obj_query.statement.compile(compile_kwargs={"literal_binds": True})}")
-        match_objs = match_obj_query.all()
-        # print(f"Found {len(match_objs)} matches for object query")
-
-        # temp check to ensure order is maintained
-        '''for ind, match_record in enumerate(match_objs):
-            if match_search_results[ind][0] != match_record.id:
-                print(f"OUT OF ORDER! {match_search_results[ind]} vs {match_record.to_dict}")'''
-
-        response_json['data'] = format_match_data(match_objs)
-        # end_time = time.perf_counter()
-        # print(f"Response time: {end_time - start_time}")
-        return response_json
-
     @api_v1.expect(search_request_model, validate=True)
     @matches_ns.response(500, 'Internal server error', error_response)
     @matches_ns.marshal_with(match_list_response, code=200)
     def post(self):
         search_data = api_v1.payload
-        return self.perform_search(search_data)
+        return perform_search(search_data)
 
+# helper method to calculate the top 50 matches from the last  24 hours (if not cached). Implemented
+# outside of the actual route so the cache warmer can call it without worrying about the endpoint timing out.
+def cached_best_matches_helper(format_id):
+    cache_key = f"best_matches_prev_day:{format_id}"
+    cached_response = redis_cache.get(cache_key)
+    if cached_response is not None:
+        cached_response = json.loads(cached_response)
+        if cached_response['success'] is True:
+            logging.info(f"Serving top 50 matches from last 24 hours for format {format_id} from cache.")
+            return cached_response
+
+    now = datetime.now()
+    search_data = {
+        "format_id": format_id,
+        "order_by": "rating",
+        "time_range": {
+            "start": (now - timedelta(hours=24)).timestamp(),
+            "end": now.timestamp()
+        },
+        "limit": 50,
+        "page": 1
+    }
+    response = perform_search(search_data)
+    if response['success'] is True:
+        response.pop('pagination')
+        redis_cache.setex(cache_key, 2100, json.dumps(response))
+        logging.info(f"Stored response for top 50 best matches today in cache with key {cache_key}")
+
+    return response
 
 """Endpoint to return the top 50 matches from the last 24 hours."""
 @matches_ns.route('/best_previous_day')
@@ -557,29 +585,4 @@ class BestMatchesFromPreviousDay(Resource):
     def get(self):
         logging.basicConfig(level=logging.INFO)
         format_id = request.args.get('format_id', current_app.config['CURRENT_FORMAT_ID'], type=int)
-        cache_key = f"best_matches_prev_day:{format_id}"
-        cached_response = redis_cache.get(cache_key)
-        if cached_response is not None:
-            cached_response = json.loads(cached_response)
-            if cached_response['success'] is True:
-                logging.info(f"Serving top 50 matches from last 24 hours for format {format_id} from cache.")
-                return cached_response
-
-        now = datetime.now()
-        search_data = {
-            "format_id": format_id,
-            "order_by": "rating",
-            "time_range": {
-                "start": (now - timedelta(hours=24)).timestamp(),
-                "end": now.timestamp()
-            },
-            "limit": 50,
-            "page": 1
-        }
-        response = SearchMatches.perform_search(search_data)
-        if response['success'] is True:
-            response.pop('pagination')
-            redis_cache.setex(cache_key, 2100, json.dumps(response))
-            logging.info(f"Stored response for top 50 best matches today in cache with key {cache_key}")
-
-        return response
+        return cached_best_matches_helper(format_id)
