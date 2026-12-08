@@ -114,9 +114,9 @@ echo "-----------------------------------------"
 PREV_JOB_END=$END_TIME
 
 echo "-----------------------------------------"
-echo "Assigning sets to all newly ingested matches for format '[Gen 9 Champions] VGC 2026 Reg M-B' (ID=10)"
+echo "Assigning sets to all newly ingested matches for format '[Gen 9 Champions] VGC 2026 Reg M-D' (ID=12)"
 echo "-----------------------------------------"
-/root/ReplayGenieAPI/venv/bin/flask showdown assign-set -f 10
+/root/ReplayGenieAPI/venv/bin/flask showdown assign-set -f 12
 EXIT_CODE=$?
 END_TIME=$(date +%s)
 END_TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
@@ -124,7 +124,7 @@ DURATION=$((END_TIME - PREV_JOB_END))
 MINUTES=$((DURATION / 60))
 SECONDS=$((DURATION % 60))
 echo "-----------------------------------------"
-echo "Done assiging sets to matches for format '[Gen 9 Champions] VGC 2026 Reg M-B' (ID=10) at ${END_TIMESTAMP}"
+echo "Done assiging sets to matches for format '[Gen 9 Champions] VGC 2026 Reg M-D' (ID=12) at ${END_TIMESTAMP}"
 echo "Duration: ${MINUTES}m ${SECONDS}s (${DURATION} seconds)"
 echo "Exit code: ${EXIT_CODE}"
 echo "-----------------------------------------"
