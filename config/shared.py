@@ -11,9 +11,9 @@ class Config(object):
     REQUEST_DELAY = 2
 
     # Config values for use in the UI
-    CURRENT_FORMAT_ID = 11
+    CURRENT_FORMAT_ID = 12
     MIN_ANDROID_VERSION = 1
     MIN_IOS_VERSION = 1
     MIN_WEB_VERSION = 1
-    MIN_CATALOG_VERSION = 5
+    MIN_CATALOG_VERSION = 6
     CURRENT_API_VERSION = 1
